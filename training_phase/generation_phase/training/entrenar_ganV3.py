@@ -1,0 +1,172 @@
+import os
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+from torchvision import transforms
+import torchvision.utils as vutils
+from PIL import Image
+import numpy as np
+from transformers import ViTForImageClassification
+import torch.nn.functional as F
+
+                          
+BASE_DIR = 'dataset_preprocesado'
+                                                                    
+ESCENARIOS = [1, 2, 3, 4, 5, 6] 
+BATCH_SIZE = 8
+EPOCHS = 40
+LR_G = 0.0002
+LR_D = 0.0002
+
+LAMBDA_L1 = 100
+LAMBDA_VIT = 10
+
+                                                     
+LABEL_MAP = {
+    1: 0, 2: 0, 3: 0, 8: 0, 10: 0,                                   
+    4: 1, 5: 1, 6: 1, 7: 1, 9: 1, 11: 1, 12: 1                       
+}
+
+OUTPUT_SAMPLES_DIR = 'muestras_gan_v3'
+os.makedirs(OUTPUT_SAMPLES_DIR, exist_ok=True)
+
+                             
+class RssiCsiDataset(Dataset):
+    def __init__(self, base_dir, escenarios, transform=None):
+        self.pares = []
+        for esc in escenarios:
+            clase_real = LABEL_MAP.get(esc)
+            if clase_real is None: continue
+                
+            rssi_dir = os.path.join(base_dir, 'ventanas_rssi', f'escenario_{esc}')
+            img_dir = os.path.join(base_dir, 'imagenes_csi', f'escenario_{esc}')
+            
+            if not os.path.exists(rssi_dir) or not os.path.exists(img_dir): continue
+                
+            for rssi_file in os.listdir(rssi_dir):
+                if rssi_file.endswith('.npy'):
+                    img_file = rssi_file.replace('_rssi_', '_img_').replace('.npy', '.png')
+                    img_path = os.path.join(img_dir, img_file)
+                    if os.path.exists(img_path):
+                
+                        self.pares.append({
+                            'rssi': os.path.join(rssi_dir, rssi_file), 
+                            'img': img_path,
+                            'label': clase_real
+                        })
+        self.transform = transform
+
+    def __len__(self): return len(self.pares)
+    
+    def __getitem__(self, idx):
+        rssi_data = np.load(self.pares[idx]['rssi'])
+        rssi_data = (rssi_data + 100) / 100.0 
+        image = Image.open(self.pares[idx]['img']).convert('L')
+        if self.transform: image = self.transform(image)
+        label = self.pares[idx]['label']
+        
+                                                                
+        return torch.tensor(rssi_data, dtype=torch.float32), image, torch.tensor(label, dtype=torch.long)
+
+transform_gan = transforms.Compose([transforms.Resize((128, 128)), transforms.ToTensor()])
+
+                             
+class Generador(nn.Module):
+    def __init__(self):
+        super(Generador, self).__init__()
+        self.fc = nn.Sequential(nn.Linear(60, 256), nn.ReLU(True), nn.Linear(256, 128 * 8 * 8), nn.ReLU(True))
+        self.decoder = nn.Sequential(
+            nn.ConvTranspose2d(128, 64, 4, 2, 1), nn.BatchNorm2d(64), nn.ReLU(True),
+            nn.ConvTranspose2d(64, 32, 4, 2, 1),  nn.BatchNorm2d(32), nn.ReLU(True),
+            nn.ConvTranspose2d(32, 16, 4, 2, 1),  nn.BatchNorm2d(16), nn.ReLU(True),
+            nn.ConvTranspose2d(16, 1, 4, 2, 1),   nn.Sigmoid() 
+        )
+    def forward(self, x):
+        x = self.fc(x)
+        return self.decoder(x.view(-1, 128, 8, 8))
+
+class Discriminador(nn.Module):
+    def __init__(self):
+        super(Discriminador, self).__init__()
+        self.main = nn.Sequential(
+            nn.Conv2d(1, 16, 4, 2, 1), nn.LeakyReLU(0.2, inplace=True),
+            nn.Conv2d(16, 32, 4, 2, 1), nn.BatchNorm2d(32), nn.LeakyReLU(0.2, inplace=True),
+            nn.Conv2d(32, 64, 4, 2, 1), nn.BatchNorm2d(64), nn.LeakyReLU(0.2, inplace=True),
+            nn.Conv2d(64, 128, 4, 2, 1), nn.BatchNorm2d(128), nn.LeakyReLU(0.2, inplace=True),
+            nn.Flatten(), nn.Linear(128 * 8 * 8, 1), nn.Sigmoid()
+        )
+    def forward(self, x): return self.main(x)
+
+                        
+device = torch.device('cuda' if torch.cuda.is_available() else ('mps' if torch.backends.mps.is_available() else 'cpu'))
+dataset = RssiCsiDataset(BASE_DIR, ESCENARIOS, transform_gan)
+dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True)
+
+netG = Generador().to(device)
+netD = Discriminador().to(device)
+
+print("Cargando al ViT Profesor...")
+netViT = ViTForImageClassification.from_pretrained('google/vit-base-patch16-224-in21k', num_labels=2)
+netViT.load_state_dict(torch.load('vit_csi_movimiento2.pth', map_location=device, weights_only=True))
+netViT.to(device)
+netViT.eval()
+for param in netViT.parameters(): param.requires_grad = False 
+
+criterion_GAN = nn.BCELoss()
+criterion_L1 = nn.L1Loss() 
+criterion_ViT = nn.CrossEntropyLoss()
+
+optimizerG = torch.optim.Adam(netG.parameters(), lr=LR_G, betas=(0.5, 0.999))
+optimizerD = torch.optim.Adam(netD.parameters(), lr=LR_D, betas=(0.5, 0.999))
+
+                                   
+print("\n--- Iniciando Entrenamiento V3 (Balanceado: 0 y 1) ---")
+
+for epoch in range(EPOCHS):
+
+    for i, (rssi, csi_real, etiqueta_real_mov) in enumerate(dataloader):
+        rssi = rssi.to(device)
+        csi_real = csi_real.to(device)
+        etiqueta_real_mov = etiqueta_real_mov.to(device)
+        b_size = csi_real.size(0)
+
+        etiqueta_gan_real = torch.ones((b_size, 1), device=device)
+        etiqueta_gan_falsa = torch.zeros((b_size, 1), device=device)
+
+                                      
+        netD.zero_grad()
+        errD_real = criterion_GAN(netD(csi_real), etiqueta_gan_real)
+        csi_falso = netG(rssi)
+        errD_falso = criterion_GAN(netD(csi_falso.detach()), etiqueta_gan_falsa)
+        errD = errD_real + errD_falso
+        errD.backward()
+        optimizerD.step()
+                 
+        netG.zero_grad()
+        errG_GAN = criterion_GAN(netD(csi_falso), etiqueta_gan_real)
+        errG_L1 = criterion_L1(csi_falso, csi_real)
+                                           
+        csi_falso_rgb = csi_falso.repeat(1, 3, 1, 1) 
+        csi_falso_resized = F.interpolate(csi_falso_rgb, size=(224, 224), mode='bilinear', align_corners=False)
+        csi_falso_vit_ready = (csi_falso_resized - 0.5) / 0.5 
+        
+        outputs_vit = netViT(csi_falso_vit_ready)
+        
+        errG_ViT = criterion_ViT(outputs_vit.logits, etiqueta_real_mov)
+        
+        errG = errG_GAN + (LAMBDA_L1 * errG_L1) + (LAMBDA_VIT * errG_ViT)
+        errG.backward()
+        optimizerG.step()
+        
+        if i % 20 == 0:
+            print(f"  -> Lote [{i}/{len(dataloader)}] | D_Loss: {errD.item():.4f} | G_Loss: {errG.item():.4f} | ViT_Penalty: {errG_ViT.item():.4f}")
+
+    print(f"Época [{epoch+1}/{EPOCHS}] Completada | D_Loss: {errD.item():.4f} | G_Loss: {errG.item():.4f} | ViT_Penalty: {errG_ViT.item():.4f}")
+    
+    if (epoch + 1) % 2 == 0 or epoch == 0:
+        with torch.no_grad():
+            comparativa = torch.cat([csi_real[:4], netG(rssi[:4])], dim=0)
+            vutils.save_image(comparativa, os.path.join(OUTPUT_SAMPLES_DIR, f'gan_v3_ep_{epoch+1:02d}.png'), nrow=4, normalize=False)
+
+torch.save(netG.state_dict(), 'gan_v3.pth')
+print("\nModelo guardado como 'gan_v3.pth'")

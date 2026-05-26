@@ -1,0 +1,13 @@
+.venv/
+
+# Model artifacts
+*.pth
+*.pkl
+*.h5
+*.pt
+
+# OS artifacts
+**/.DS_Store
+
+# Legacy folder name kept ignored if present
+modelos/
